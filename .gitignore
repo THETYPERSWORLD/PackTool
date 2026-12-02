@@ -1,0 +1,5 @@
+# 只允许提交源码与说明文档，其它本地文件一律不进仓库
+*
+!.gitignore
+!pack.py
+!README.md
