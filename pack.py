@@ -11,6 +11,7 @@
 import ast
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -159,6 +160,8 @@ name = "hook-%s.py" % pkg.replace("-", "_")
 print(1 if any(os.path.exists(os.path.join(d, name)) for d in dirs) else 0)
 """
 
+# 探测 hook 要起一次子进程，打包路径上同一个包可能被问两次，结果按
+# (解释器, 包名) 缓存；键里带解释器是因为不同环境的 PyInstaller 版本不一样。
 _hook_cache = {}
 
 
@@ -167,6 +170,7 @@ def has_hook(py, pkg):
     if key not in _hook_cache:
         ok = False
         try:
+            # 必须在目标解释器里查：当前进程可能根本没装 PyInstaller 或版本不同。
             res = subprocess.run(
                 [str(py), "-c", HOOK_PROBE, pkg], capture_output=True,
                 text=True, encoding="utf-8", errors="replace", timeout=60,
@@ -203,6 +207,67 @@ def venv_python(venv):
     return cands[0] if os.name == "nt" else cands[1]
 
 
+def _probe_python(cand):
+    """候选程序是否真是可用的解释器；返回它自报的 python 路径。
+
+    不能只看 PATH：py.exe 是启动器、Store 版的 python 只是应用执行别名，
+    直接拿它们跑 pip 会失败或弹窗，必须让候选自己报一次 sys.executable。
+    """
+    try:
+        res = subprocess.run(
+            [str(cand), "-c", "import sys; print(sys.executable)"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    out = [x.strip() for x in (res.stdout or "").splitlines() if x.strip()]
+    if not out:
+        return None
+    p = Path(out[-1])
+    return p if p.is_file() else None
+
+
+_INTERP = {"done": False, "path": None}
+
+
+def resolve_interpreter():
+    """本机可用解释器。打包成 exe 后 sys.executable 是工具自身，不能当 Python 用。
+
+    顺序：PACKTOOL_PYTHON（用户显式指定，环境异常时的兜底）→ py 启动器 →
+    PATH 里的 python/python3。只探测一次并缓存：选完文件夹与打包前都会问，
+    每次重新探测要多等几秒。
+    """
+    if not getattr(sys, "frozen", False):
+        return Path(sys.executable)
+    if _INTERP["done"]:
+        return _INTERP["path"]
+    cands = []
+    env = os.environ.get("PACKTOOL_PYTHON", "").strip()
+    if env:
+        cands.append(Path(env))
+    if os.name == "nt" and shutil.which("py"):
+        cands.append(Path(shutil.which("py")))
+    for name in ("python", "python3"):
+        p = shutil.which(name)
+        if p:
+            cands.append(Path(p))
+    found = None
+    for cand in cands:
+        if "windowsapps" in str(cand).lower():
+            # Store 的 python 是应用执行别名，子进程里常打不开，跳过免得白等超时。
+            continue
+        real = _probe_python(cand)
+        if real:
+            found = real
+            break
+    _INTERP.update(done=True, path=found)
+    return found
+
+
 def module_available(py, mod):
     try:
         res = subprocess.run([str(py), "-c", "import " + mod], capture_output=True, timeout=60)
@@ -215,13 +280,26 @@ def norm_name(name):
     return re.sub(r"[-_.]+", "-", name.strip()).lower()
 
 
+# pip freeze 要 1~2 秒，refresh() 和 specs() 都会调；按解释器路径分开缓存——
+# 不同 venv 装的版本可能不同，共用一个结果会把版本钉错。
+_version_cache = {}
+
+
 def installed_versions(py):
+    if not py:
+        return {}
+    key = str(py).lower()
+    if key in _version_cache:
+        return dict(_version_cache[key])
     try:
         res = subprocess.run(
             [str(py), "-m", "pip", "freeze"], capture_output=True,
             text=True, encoding="utf-8", errors="replace", timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
     except (OSError, subprocess.SubprocessError):
+        # 解释器不对（比如把 exe 当 python）时这里会挂到超时：直接按「没装」返回，
+        # 由界面区分「未安装」和「未找到 Python」，不要在这里弹窗打断扫描。
         return {}
     vers = {}
     for line in (res.stdout or "").splitlines():
@@ -231,6 +309,7 @@ def installed_versions(py):
         name, ver = line.split("==", 1)
         if name and ver:
             vers[norm_name(name)] = ver.strip()
+    _version_cache[key] = dict(vers)
     return vers
 
 
@@ -431,6 +510,7 @@ class Runner(QThread):
             self.line.emit("")
             self.line.emit(">>> " + label)
             self.line.emit("    " + " ".join(cmd))
+            # 提前一步检查：venv 没建成时 Popen 只抛一句 WinError，看不出是环境问题。
             if os.sep in cmd[0] and not os.path.exists(cmd[0]):
                 self.line.emit("[找不到程序] " + cmd[0] + "（虚拟环境没有创建成功）")
                 code = -1
@@ -624,6 +704,7 @@ class MainWindow(QWidget):
         super().__init__()
         self.root = None
         self.venv = None
+        self.interp = None
         self.rows = []
         self.runner = None
         self.auto_name = True
@@ -828,12 +909,10 @@ class MainWindow(QWidget):
         self.btn_help = QPushButton("帮助")
         self.btn_help.setToolTip("软件说明与常见问题")
         self.btn_help.clicked.connect(self.show_help)
-        self.btn_help.setMinimumHeight(36)
         self.btn_cancel = QPushButton("取消打包")
         self.btn_cancel.setObjectName("danger")
         self.btn_cancel.setToolTip("强制结束正在运行的 pip / PyInstaller 子进程")
         self.btn_cancel.clicked.connect(self.cancel_build)
-        self.btn_cancel.setMinimumHeight(36)
         self.btn_cancel.setVisible(False)
         # 底部按钮等宽并占满整行（宽度由 fit_buttons 计算；取消按钮隐藏时不占位）
         for b in (self.btn_run, self.btn_cancel, self.btn_req, self.btn_bat, self.btn_open, self.btn_help):
@@ -983,6 +1062,11 @@ class MainWindow(QWidget):
             self.append("虚拟环境：%s（%s）" % (self.venv, venv_python(self.venv)))
         else:
             self.append("虚拟环境：未发现（打包前会询问是否创建）")
+        self.interp = resolve_interpreter()
+        if self.interp:
+            self.append("本机解释器：%s" % self.interp)
+        else:
+            self.append("本机解释器：未找到（无法判断已装版本；打包前请先装 Python）")
         pys = sorted(str(p.relative_to(self.root)).replace("\\", "/") for p in iter_py(self.root))
         self.entry.blockSignals(True)
         self.entry.clear()
@@ -1004,8 +1088,9 @@ class MainWindow(QWidget):
             return
         total, imports = scan_imports(self.root)
         self.rows = classify(self.root, imports)
-        py = venv_python(self.venv) if self.venv else Path(sys.executable)
-        pins = installed_versions(py) if py.exists() else {}
+        py = venv_python(self.venv) if self.venv else self.interp
+        py = Path(py) if py else None
+        pins = installed_versions(py) if py and py.exists() else {}
         self.table.setRowCount(0)
         for r in self.rows:
             if r["kind"] in ("local", "stdlib"):
@@ -1018,10 +1103,13 @@ class MainWindow(QWidget):
             chk.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(i, 0, chk)
             ver = pins.get(norm_name(r["pkg"]))
+            # 必须区分两种「查不到」：有解释器但没装 -> 未安装；压根没有解释器 -> 未知。
+            # 混成一句时，冻结版把 PackTool.exe 当 Python 会谎报「未安装」，误导用户。
+            ver_text = ver or ("未安装" if py else "未知（未找到 Python）")
             cells = [
                 (1, r["pkg"], Qt.AlignLeft),
                 (2, r["imp"], Qt.AlignLeft),
-                (3, ver or "未安装", Qt.AlignLeft),
+                (3, ver_text, Qt.AlignLeft),
                 (4, ", ".join(r["files"][:3]) + (" ..." if len(r["files"]) > 3 else ""), Qt.AlignLeft),
                 (5, KIND_LABEL[r["kind"]], Qt.AlignLeft),
             ]
@@ -1031,8 +1119,11 @@ class MainWindow(QWidget):
                 if col == 3:
                     if ver:
                         it.setToolTip("本机已装 " + ver + "，打包时按这个版本钉住（取消勾选底部的复用选项可装最新）")
-                    else:
+                    elif py:
                         it.setToolTip("本机（虚拟环境）没有装这个包，打包时会现场安装")
+                        it.setForeground(QColor("#b45309"))
+                    else:
+                        it.setToolTip("没有找到可用的本机 Python，无法判断是否已安装；装好 Python 后点「重新识别」")
                         it.setForeground(QColor("#b45309"))
                 else:
                     it.setToolTip(value)
@@ -1048,14 +1139,19 @@ class MainWindow(QWidget):
         if not self.cb_pin.isChecked():
             return pkgs
         pins = {}
-        cands = [Path(sys.executable)]
+        cands = []
         if self.venv:
             cands.append(venv_python(self.venv))
+        if self.interp:
+            cands.append(Path(self.interp))
+        seen = set()
         for cand in cands:
-            if not cand.exists():
+            key = str(cand).lower()
+            if key in seen or not cand.exists():
                 continue
-            for key, ver in installed_versions(cand).items():
-                pins.setdefault(key, ver)
+            seen.add(key)
+            for name, ver in installed_versions(cand).items():
+                pins.setdefault(name, ver)
         out = []
         for pkg in pkgs:
             if any(op in pkg for op in ("==", ">=", "<=", "~=", "!=")):
@@ -1169,15 +1265,17 @@ class MainWindow(QWidget):
             self.cb_console.isChecked(),
             adddata,
         )
+        # gen_bat 只拼命令文本，不需要解释器；start_build 已经定好解释器，显式传入，
+        # 避免两处各推一遍、推不一致。
         if py is None:
-            py = venv_python(self.venv) if self.venv else Path(sys.executable)
+            py = venv_python(self.venv) if self.venv else self.interp
         extra, done = [], set()
         for pkg in self.packages():
             low = pkg.lower()
             if low not in COLLECT_ALL or low in done:
                 continue
             done.add(low)
-            if has_hook(py, low):
+            if py is not None and has_hook(py, low):
                 self.append("  %s 自带 PyInstaller hook，只收本平台文件（跳过 --collect-all）" % pkg)
                 continue
             extra += ["--collect-all", pkg]
@@ -1203,6 +1301,11 @@ class MainWindow(QWidget):
             msg_warn(self, "找不到图标文件：%s" % icon)
             return
 
+        missing = (
+            "打包后的工具自身不含 pip，需要本机 Python。\n"
+            "请安装 Python 并加入 PATH，或给项目创建 .venv，\n"
+            "也可设置环境变量 PACKTOOL_PYTHON 指向 python.exe。"
+        )
         venv = find_venv(self.root)
         create = False
         if venv is None:
@@ -1217,23 +1320,35 @@ class MainWindow(QWidget):
             if choice == "cancel":
                 return
             create = choice == "yes"
-            venv = self.root / ".venv"
+            # 「不创建」必须留 None：占位成 .venv 会让后面拼出不存在的解释器路径，
+            # 源码运行时也会报「找不到程序」。
+            venv = self.root / ".venv" if create else None
 
-        py = venv_python(venv) if venv else Path(sys.executable)
+        if create:
+            if not self.interp or not Path(self.interp).exists():
+                msg_warn(self, "找不到可用的本机 Python，无法创建虚拟环境。", missing, title="缺少 Python")
+                return
+            py = venv_python(venv)
+        else:
+            py = venv_python(venv) if venv else self.interp
+            if not py or not Path(py).exists():
+                msg_warn(self, "找不到可用的 Python 解释器。", missing, title="缺少 Python")
+                return
+        py = Path(py)
         args = self.build_args(py)
         req = self.root / "requirements.txt"
         need_pyi = True
-        if not create and py.exists():
+        if not create:
             need_pyi = not module_available(py, "PyInstaller")
 
         def vpy(*extra):
-            return [str(venv_python(venv))] + list(extra)
+            return [str(py)] + list(extra)
 
         self.venv = venv
         pkgs = self.specs()
         steps = []
         if create:
-            steps.append(("创建虚拟环境", lambda: [sys.executable, "-m", "venv", str(venv)]))
+            steps.append(("创建虚拟环境", lambda: [str(self.interp), "-m", "venv", str(venv)]))
         if pkgs:
             steps.append(("安装依赖", lambda: vpy("-m", "pip", "install", *pkgs)))
         elif req.exists():

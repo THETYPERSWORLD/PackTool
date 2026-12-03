@@ -132,7 +132,8 @@ exe 的文件图标由 `--icon` 写入；如果资源管理器仍显示旧图标
 - 只能为当前系统打包：Windows 上打不出 Linux / macOS 的产物，反之亦然；
 - 工具不联网、不上传代码，只在本地调用 `pip` 和 `pyinstaller`；
 - 打包过程会写项目目录下的 `build/`、`dist/`、`.spec`、`requirements.txt`，请确认这些路径可以写；
-- 界面基于 PySide6，若启动报缺模块，先 `pip install PySide6`。
+- 界面基于 PySide6，若启动报缺模块，先 `pip install PySide6`；
+- 打包成 exe 后，工具会自己探测本机 Python 来读「本机版本」；若探测不到（多版本共存、Microsoft Store 版 Python），设环境变量 `PACKTOOL_PYTHON` 指向 python.exe 再启动。
 
 ---
 
